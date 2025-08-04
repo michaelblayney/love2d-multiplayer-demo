@@ -1,130 +1,139 @@
 local socket = require "socket"
 
 -- Network variables
-local isServer = false
 local server = nil
 local client = nil
 local connection = nil
-local host = "localhost"
+local server_ip = ""
 local port = 12345
 
--- UI variables
-local currentMessage = ""
-local receivedMessage = ""
-local mode = "menu" -- "menu", "server", "client"
-local font = nil
+-- Message variables
+local message = ""
+local received = ""
+
+-- Game state
+local state = "menu" -- "menu", "chat", "input_ip"
+local role = nil -- "server", "client"
+local ignore_next_textinput = false
+local connection_timer = 0
+local connecting = false
 
 function love.load()
-    font = love.graphics.newFont(20)
-    love.graphics.setFont(font)
+    -- Start in menu
 end
 
 function love.update(dt)
-    if mode == "server" then
-        -- Server mode: accept connections and receive messages
-        if server and not connection then
-            connection = server:accept()
+    if state == "chat" then
+        if role == "server" and server then
             if connection then
-                connection:settimeout(0) -- Non-blocking
+                local data = connection:receive()
+                if data then received = data end
+            else
+                connection = server:accept()
+                if connection then connection:settimeout(0) end
             end
+        elseif role == "client" and client then
+            local data = client:receive()
+            if data then received = data end
         end
-        
-        if connection then
-            local data, err = connection:receive()
-            if data then
-                receivedMessage = data
-            end
-        end
-        
-    elseif mode == "client" then
-        -- Client mode: receive messages
-        if client then
-            local data, err = client:receive()
-            if data then
-                receivedMessage = data
-            end
+    elseif state == "input_ip" and connecting then
+        connection_timer = connection_timer + dt
+        if connection_timer >= 5 then
+            -- Timeout after 5 seconds
+            if client then client:close() end
+            client = nil
+            server_ip = ""
+            connecting = false
+            connection_timer = 0
         end
     end
 end
 
 function love.draw()
-    if mode == "menu" then
-        love.graphics.print("Press 'S' to start as Server", 50, 100)
-        love.graphics.print("Press 'C' to connect as Client", 50, 130)
-        love.graphics.print("Press 'Escape' to quit", 50, 160)
-        
-    elseif mode == "server" then
-        love.graphics.print("Server Mode - Waiting for client...", 50, 50)
-        if connection then
-            love.graphics.print("Client connected!", 50, 80)
+    if state == "menu" then
+        love.graphics.print("Press 'S' for Server or 'C' for Client", 10, 10)
+    elseif state == "input_ip" then
+        love.graphics.print("Enter server IP address:", 10, 10)
+        love.graphics.print("IP: " .. server_ip, 10, 40)
+        if connecting then
+            love.graphics.print("Connecting... (" .. math.floor(5 - connection_timer) .. "s)", 10, 70)
+        else
+            love.graphics.print("Press Enter to connect", 10, 70)
         end
-        love.graphics.print("Type your message: " .. currentMessage, 50, 150)
-        love.graphics.print("Received: " .. receivedMessage, 50, 200)
-        love.graphics.print("Press Enter to send, Escape to quit", 50, 250)
-        
-    elseif mode == "client" then
-        love.graphics.print("Client Mode - Connected to server", 50, 50)
-        love.graphics.print("Type your message: " .. currentMessage, 50, 150)
-        love.graphics.print("Received: " .. receivedMessage, 50, 200)
-        love.graphics.print("Press Enter to send, Escape to quit", 50, 250)
+    elseif state == "chat" then
+        if role == "server" then
+            love.graphics.print("SERVER - Your IP: " .. (server_ip or "unknown"), 10, 10)
+            love.graphics.print("Type: " .. message, 10, 40)
+            love.graphics.print("Received: " .. received, 10, 70)
+            love.graphics.print("Enter to send", 10, 100)
+        else
+            love.graphics.print("Type: " .. message, 10, 10)
+            love.graphics.print("Received: " .. received, 10, 40)
+            love.graphics.print(role:upper(), 10, 70)
+            love.graphics.print("Enter to send", 10, 100)
+        end
     end
 end
 
 function love.textinput(text)
-    if mode == "server" or mode == "client" then
-        currentMessage = currentMessage .. text
+    if ignore_next_textinput then
+        ignore_next_textinput = false
+        return
+    end
+    if state == "chat" then
+        message = message .. text
+    elseif state == "input_ip" and not connecting then
+        server_ip = server_ip .. text
     end
 end
 
 function love.keypressed(key)
-    if key == "escape" then
-        -- Clean up connections
-        if connection then connection:close() end
-        if client then client:close() end
-        if server then server:close() end
-        love.event.quit()
-        
-    elseif mode == "menu" then
+    if state == "menu" then
         if key == "s" then
-            -- Start as server
-            mode = "server"
-            server = socket.bind(host, port)
+            ignore_next_textinput = true
+            role = "server"
+            server = socket.bind("*", port)
             if server then
-                server:settimeout(0) -- Non-blocking
-                print("Server started on " .. host .. ":" .. port)
-            else
-                print("Failed to start server")
-                mode = "menu"
+                server:settimeout(0)
+                -- Get local IP address
+                local s = socket.udp()
+                s:setpeername("8.8.8.8", 80)
+                server_ip = s:getsockname()
+                s:close()
+                state = "chat"
             end
-            
         elseif key == "c" then
-            -- Connect as client
-            mode = "client"
-            client = socket.connect(host, port)
-            if client then
-                client:settimeout(0) -- Non-blocking
-                print("Connected to server")
-            else
-                print("Failed to connect to server")
-                mode = "menu"
-            end
+            ignore_next_textinput = true
+            role = "client"
+            server_ip = ""
+            state = "input_ip"
         end
-        
-    elseif mode == "server" or mode == "client" then
-        if key == "return" then
-            -- Send message
-            if currentMessage ~= "" then
-                if mode == "server" and connection then
-                    connection:send(currentMessage .. "\n")
-                elseif mode == "client" and client then
-                    client:send(currentMessage .. "\n")
-                end
-                currentMessage = ""
+    elseif state == "input_ip" then
+        if key == "return" and server_ip ~= "" and not connecting then
+            connecting = true
+            connection_timer = 0
+            client = socket.connect(server_ip, port)
+            if client then
+                client:settimeout(0)
+                state = "chat"
+                connecting = false
             end
-            
+        elseif key == "backspace" and not connecting then
+            server_ip = server_ip:sub(1, -2)
+        end
+    elseif state == "chat" then
+        if key == "return" and message ~= "" then
+            -- Send message
+            if role == "server" and connection then
+                connection:send(message .. "\n")
+            elseif role == "client" and client then
+                client:send(message .. "\n")
+            end
+            message = ""
         elseif key == "backspace" then
-            -- Remove last character
-            currentMessage = currentMessage:sub(1, -2)
+            message = message:sub(1, -2)
         end
     end
 end
+
+
